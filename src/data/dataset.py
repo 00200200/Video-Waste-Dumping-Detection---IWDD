@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import av
 import lightning as L
 import numpy as np
 import torch
@@ -88,39 +89,52 @@ class VideoFolder(Dataset):
     def __getitem__(self, idx):
         clip_info = self.clips[idx]
 
-        encoded_video = EncodedVideo.from_path(clip_info["video_path"])
-        video_data = encoded_video.get_clip(
-          start_sec=clip_info["start_time"], 
-          end_sec=clip_info["end_time"]
-        )
-        encoded_video.close()
-        frames = video_data["video"]
-        frames = frames / 255.0
+        container = av.open(clip_info["video_path"])
+        stream = container.streams.video[0]
 
-        total_frames = frames.shape[1]
-        indices = torch.linspace(0, total_frames - 1, self.num_frames).long()
-        frames = frames[:, indices, :, :]
+        fps = float(stream.average_rate)
+        start_frame = int(clip_info["start_time"] * fps)
+        end_frame = int(clip_info["end_time"] * fps)
+
+        frame_indices = torch.linspace(
+            start_frame, end_frame - 1, self.num_frames
+        ).long().tolist()
+        frame_set = set(frame_indices)
+
+        frames = []
+        for i, frame in enumerate(container.decode(video=0)):
+            if i > end_frame:
+                break
+            if i in frame_set:
+                img = frame.to_ndarray(format="rgb24")
+                frames.append(img)
+
+        container.close()
+
+        frames = torch.from_numpy(np.stack(frames)).float() / 255.0
+        # print(f'Frames before permutation, from numpy: {frames.shape}')
+        frames = frames.permute(3, 0, 1, 2)  # T, C, H, W
+        # print(f'Frames after permutation, from numpy: {frames.shape}')
+
         if self.use_yolo and self.yolo_model:
-            frames = self._apply_bounding_box(frames)
+            frames = self._apply_bounding_box(frames).squeeze(0)
 
         if self.augmentation:
-            frames = self.apply_augmentation(frames)
+            frames = self.apply_augmentation(frames).squeeze(0)
 
-        permutated = frames.permute(1, 0, 2, 3)
-
+        frames = frames.permute(1, 0, 2, 3)
+        # print(f'Frames after permutation later (aug, bbs): {frames.shape}')
 
         if self.use_text == 1:
-            # 2 prompts -> two classes
             inputs = self.processor(
-                text=self.text_prompts, 
-                images=list(permutated),
+                text=self.text_prompts,
+                images=list(frames),
                 return_tensors="pt",
-                padding=True
-                )
+                padding=True,
+            )
         else:
-            frame_list = [frame for frame in permutated]
-            inputs = self.processor(images=frame_list, return_tensors="pt")
-        
+            inputs = self.processor(images=list(frames), return_tensors="pt")
+
         pixel_values = inputs["pixel_values"].squeeze(0)
 
         input_ids = inputs.get("input_ids")
@@ -143,6 +157,7 @@ class VideoFolder(Dataset):
             "video_timestamp": clip_info["video_timestamp"]
             }
 
+
     def apply_augmentation(self, frames):
         batch_size, num_frames, height, width = frames.shape
 
@@ -157,6 +172,7 @@ class VideoFolder(Dataset):
         return augmented_frames
 
     def _apply_bounding_box(self, frames):
+        # print(f'Frames shape for bounding box: {frames.shape}')
         _, num_frames, _, _ = frames.shape
 
         frames_with_boxes = frames.clone()
@@ -386,6 +402,7 @@ class IWDDDataModule(L.LightningDataModule):
             self.train_dataset,
             batch_size=self.batch_size,
             shuffle=True,
+            pin_memory=True,
             num_workers=self.num_workers,
             persistent_workers=self.persistent_workers,
             collate_fn=self.collate_fn_wtext if self.model_config["use_text"] == 1 else self.collate_fn,
@@ -396,6 +413,7 @@ class IWDDDataModule(L.LightningDataModule):
             self.val_dataset,
             batch_size=self.batch_size,
             shuffle=False,
+            pin_memory=True,
             num_workers=self.num_workers,
             persistent_workers=self.persistent_workers,
             collate_fn=self.collate_fn_wtext if self.model_config["use_text"] == 1 else self.collate_fn,
@@ -406,6 +424,7 @@ class IWDDDataModule(L.LightningDataModule):
             self.test_dataset,
             batch_size=self.batch_size,
             shuffle=False,
+            pin_memory=True,
             num_workers=self.num_workers,
             persistent_workers=self.persistent_workers,
             collate_fn=self.collate_fn_wtext if self.model_config["use_text"] == 1 else self.collate_fn,
